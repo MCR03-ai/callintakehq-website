@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CallIntakeHQ Formular-Ausfüller
 // @namespace    callintakehq
-// @version      1.0
+// @version      1.1
 // @description  Füllt Kontaktformulare aus, die über die Posten-Seite geöffnet werden. Captcha löst Moritz selbst; danach wird automatisch abgeschickt.
 // @match        *://*/*
 // @run-at       document-start
@@ -54,17 +54,37 @@
     if (el.tabIndex === -1 && !el.required) return false;   // Honeypot
     return true;
   };
+  const clean = (t) => (t || "").replace(/\s+/g, " ").trim();
+  const FIELD_SEL = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, select';
+  // Nur die Beschriftung, die wirklich zu DIESEM Feld gehört (nicht die Nachbarfelder).
   const labelOf = (el) => {
     let t = "";
-    if (el.id) { const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]'); if (l) t += l.innerText; }
+    if (el.id) for (const l of document.querySelectorAll('label[for="' + CSS.escape(el.id) + '"]')) t += " " + l.innerText;
     const p = el.closest("label"); if (p) t += " " + p.innerText;
+    const lb = el.getAttribute("aria-labelledby");
+    if (lb) for (const id of lb.split(/\s+/)) { const x = document.getElementById(id); if (x) t += " " + x.innerText; }
     if (el.getAttribute("aria-label")) t += " " + el.getAttribute("aria-label");
-    const w = el.closest(".gfield, .wpforms-field, .form-group, .elementor-field-group, .field, .hs-form-field, p, div");
-    if (!t.trim() && w) t = w.innerText.slice(0, 120);
-    return (t || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    if (el.title) t += " " + el.title;
+    if (!clean(t)) {
+      let w = el.parentElement;
+      for (let k = 0; w && k < 4; k++, w = w.parentElement) {
+        if (w.tagName === "FORM") break;
+        if (w.querySelectorAll(FIELD_SEL).length > 1) break;
+        const txt = clean(w.innerText);
+        if (txt) { t = txt; break; }
+      }
+    }
+    if (!clean(t)) {
+      let sib = el.previousElementSibling;
+      const holds = (x) => x.matches(FIELD_SEL) || x.querySelector(FIELD_SEL);
+      while (sib && !clean(sib.innerText) && !holds(sib)) sib = sib.previousElementSibling;
+      if (sib && !holds(sib)) t = sib.innerText;
+    }
+    return clean(t).slice(0, 120);
   };
-  const desc = (el) => [el.name, el.id, el.placeholder, labelOf(el)].join(" ").toLowerCase();
+  const desc = (el) => [labelOf(el), el.placeholder, el.name, el.id].join(" ").toLowerCase();
   const opt = (sel, re) => [...sel.options].find((o) => o.text.trim() && re.test(o.text.trim()));
+  const ADDR_FULL = P.street + ", " + P.city + ", " + P.state + " " + P.zip;
 
   function setVal(el, v) {
     const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype :
@@ -80,39 +100,86 @@
 
   function pickForm() {
     let best = null, score = -1;
-    for (const f of document.querySelectorAll("form")) {
+    const cands = [...document.querySelectorAll("form")];
+    if (!cands.length && document.querySelector("textarea")) cands.push(document.body);   // Formulare ohne <form>
+    for (const f of cands) {
       const els = [...f.querySelectorAll("input, textarea, select")].filter(vis);
       if (!els.length) continue;
       let s = els.length;
-      if (f.querySelector("textarea")) s += 10;
+      if (els.some((e) => e.tagName === "TEXTAREA")) s += 10;
       if (els.some((e) => e.type === "email" || /e-?mail/i.test(desc(e)))) s += 5;
       if (/search/i.test(f.getAttribute("role") || "") || f.querySelector('input[type="search"]')) s -= 20;
+      if (els.length <= 2 && !els.some((e) => e.tagName === "TEXTAREA")) s -= 10;   // Newsletter-Kästchen
       if (s > score) { score = s; best = f; }
     }
     return best;
+  }
+
+  const AC = { "given-name": "first", "family-name": "last", "name": "name", "email": "email", "tel": "phone",
+    "tel-national": "phone", "organization": "company", "street-address": "address", "address-line1": "addr1",
+    "address-line2": "addr2", "address-level2": "city", "address-level1": "state", "postal-code": "zip",
+    "country": "country", "country-name": "country", "url": "website" };
+
+  // Welche Art Feld ist das? Reihenfolge: autocomplete-Angabe, Feldtyp, dann die eigene Beschriftung.
+  function kind(el, type, d) {
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).filter((x) => AC[x]).pop();
+    if (ac) return AC[ac];
+    if (type === "email") return "email";
+    if (type === "tel") return "phone";
+    if (type === "url") return "website";
+    if (/e-?mail/.test(d)) return "email";
+    if (/first|fname|given/.test(d)) return "first";
+    if (/last|lname|surname|family/.test(d)) return "last";
+    if (/phone|\btel\b|mobile|cell|telephone/.test(d)) return "phone";
+    if (/company|business name|organi[sz]ation|\bfirm\b/.test(d)) return "company";
+    if (/subject|topic|regarding/.test(d)) return "subject";
+    if (/website|\burl\b|web site/.test(d)) return "website";
+    if (/address.?(line)?.?2|\bapt\b|apartment|suite|\bunit\b/.test(d)) return "addr2";
+    if (/\bzip|postal|post code|postcode/.test(d)) return "zip";
+    if (/\bcity\b|\btown\b/.test(d)) return "city";
+    if (/\bstate\b|province|region/.test(d)) return "state";
+    if (/country/.test(d)) return "country";
+    if (/address|street/.test(d)) return "address";
+    if (/hear about|referr|how did you find|find us/.test(d)) return "heard";
+    if (/\bname\b|your-name|full.?name|contact.?name|^name/.test(d)) return "name";
+    if (/message|comment|how can we help|details|question|inquiry|enquiry|describe|tell us|additional/.test(d)) return "message";
+    return "";
   }
 
   function fillForm(form, subject, message) {
     const missing = [];
     let msgDone = false, n = 0;
     const radiosDone = new Set();
-    for (const el of form.querySelectorAll("input, textarea, select")) {
+    const all = [...form.querySelectorAll("input, textarea, select")].filter((el) => {
+      const type = (el.type || "").toLowerCase();
+      return vis(el) && !["submit", "button", "image", "reset", "search", "hidden", "file", "password"].includes(type) &&
+        !(el.name && /g-recaptcha|h-captcha|cf-turnstile/.test(el.name));
+    });
+    const kinds = new Map(all.map((el) => [el, el.tagName === "SELECT" || ["checkbox", "radio"].includes(el.type) ? "" :
+      kind(el, (el.type || "").toLowerCase(), desc(el))]));
+    const has = (k) => [...kinds.values()].includes(k);
+    const splitAddr = has("city") || has("zip");
+    // Nachricht: zuerst ein Textfeld, das nach Nachricht aussieht, sonst das erste große Textfeld.
+    const tas = all.filter((el) => el.tagName === "TEXTAREA");
+    const msgEl = tas.find((el) => kinds.get(el) === "message") || tas.find((el) => !kinds.get(el)) ||
+      (!tas.length ? all.find((el) => kinds.get(el) === "message") : null);
+    if (msgEl) { if (!msgEl.value) { setVal(msgEl, message); n++; } msgDone = true; }
+    const VAL = { first: P.first, last: P.last, name: "Moritz Rauch", email: P.email, phone: P.phone, company: P.company,
+      subject: subject, website: P.website, addr1: P.street.split(",")[0], addr2: P.street.split(",").slice(1).join(",").trim(),
+      address: has("addr2") ? P.street.split(",")[0] : splitAddr ? P.street : ADDR_FULL, city: P.city, state: P.state, zip: P.zip, country: P.country, heard: P.heard };
+    for (const el of all) {
+      if (el === msgEl) continue;
       const type = (el.type || "").toLowerCase(), tag = el.tagName.toLowerCase();
-      if (!vis(el) || ["submit", "button", "image", "reset", "search", "hidden", "file", "password"].includes(type)) continue;
-      if (el.name && /g-recaptcha|h-captcha|cf-turnstile/.test(el.name)) continue;
       const d = desc(el);
       const req = el.required || el.getAttribute("aria-required") === "true" || /\*/.test(labelOf(el));
-      const fillTxt = (v) => { if (!el.value) { setVal(el, v); n++; } };
-      if (tag === "textarea" || (["text", ""].includes(type) && !msgDone && /message|comment|how can we help|details|question|inquiry|describe/.test(d))) {
-        if (!msgDone) { fillTxt(message); msgDone = true; }
-      } else if (tag === "select") {
+      if (tag === "select") {
         let o = null;
         if (/\bstate\b|province/.test(d)) o = opt(el, /^(texas|tx)$/i);
         else if (/country/.test(d)) o = opt(el, /^(united states|usa|us|united states of america)$/i);
         else if (/hear|referr|source|find us/.test(d)) o = opt(el, /website|internet|online|google|search|other/i);
         else if (/contact (method|preference)|prefer/.test(d)) o = opt(el, /e-?mail/i);
         if (!o) o = opt(el, /^(other|general|general (question|inquiry)|question|inquiry|something else|business|partnership|vendor|other inquiry)/i);
-        if (o && el.selectedIndex <= 0) { setVal(el, o.value); n++; } else if (!o && req) missing.push(labelOf(el) || el.name);
+        if (o && el.selectedIndex <= 0) { setVal(el, o.value); n++; } else if (!o && req && el.selectedIndex <= 0) missing.push(labelOf(el) || el.name);
       } else if (type === "checkbox") {
         if (/consent|agree|privacy|terms|policy|accept|contact me|permission|acknowledge|human|i understand/.test(d)) { check(el); n++; }
         else if (req) missing.push(labelOf(el) || el.name);
@@ -123,22 +190,17 @@
         else if (req && !form.querySelector('input[type="radio"][name="' + CSS.escape(el.name) + '"]:checked')) {
           missing.push(labelOf(el) || el.name); radiosDone.add(key);
         }
-      } else if (type === "email" || /e-?mail/.test(d)) fillTxt(P.email);
-      else if (["date", "datetime-local", "time", "month", "week"].includes(type)) { if (req) missing.push(labelOf(el)); }
-      else if (/first|fname|given/.test(d)) fillTxt(P.first);
-      else if (/last|lname|surname|family/.test(d)) fillTxt(P.last);
-      else if (/company|business|organi[sz]ation/.test(d)) fillTxt(P.company);
-      else if (/subject|topic|regarding/.test(d)) fillTxt(subject);
-      else if (/website|\burl\b|web site/.test(d)) fillTxt(P.website);
-      else if (type === "tel" || /phone|\btel\b|mobile|cell/.test(d)) fillTxt(P.phone);
-      else if (/service|job|property|project|install|appointment|vehicle|pet/.test(d) && /zip|postal|address|street|city|date|time|location/.test(d)) { if (req) missing.push(labelOf(el)); }
-      else if (/\bzip\b|postal|post code|postcode/.test(d)) fillTxt(P.zip);
-      else if (/\bcity\b|\btown\b/.test(d)) fillTxt(P.city);
-      else if (/\bstate\b/.test(d)) fillTxt(P.state);
-      else if (/address|street/.test(d)) fillTxt(P.street);
-      else if (/hear|referr|how did you find/.test(d)) fillTxt(P.heard);
-      else if (/\bname\b|your-name|full.?name|contact.?name|^name/.test(d)) fillTxt(P.full);
-      else if (req && !el.value) missing.push(labelOf(el) || el.name);
+      } else if (["date", "datetime-local", "time", "month", "week", "number"].includes(type)) {
+        if (req && !el.value) missing.push(labelOf(el) || el.name);
+      } else {
+        const k = kinds.get(el);
+        const v = k === "message" ? (msgDone ? "" : message) : VAL[k];
+        if (k === "message" && !msgDone) msgDone = true;
+        if (v && !el.value) {
+          const max = +el.getAttribute("maxlength");
+          setVal(el, max > 0 && k !== "message" ? v.slice(0, max) : v); n++;
+        } else if (!v && req && !el.value) missing.push(labelOf(el) || el.name);
+      }
     }
     return { n, msgDone, missing };
   }
