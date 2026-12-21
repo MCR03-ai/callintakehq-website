@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CallIntakeHQ Formular-Ausfüller
 // @namespace    callintakehq
-// @version      1.4
+// @version      1.4.1
 // @description  Füllt Kontaktformulare aus, die über die Posten-Seite geöffnet werden. Ohne Captcha wird gleich abgeschickt, mit Captcha sobald es gelöst ist.
 // @match        *://*/*
 // @run-at       document-start
@@ -190,6 +190,7 @@
       } else if (type === "checkbox") {
         const marketing = /\bsms\b|text messages?|marketing|newsletter|promotion|special offers|mailing list/.test(d);
         if (req || (!marketing && /consent|agree|privacy|terms|policy|accept|contact me|permission|acknowledge|human|i understand/.test(d))) { check(el); n++; }
+        else if (marketing && el.checked) el.click();   // vorab angehakte SMS-/Werbe-Zustimmung wieder raus
         else if (req) missing.push(labelOf(el) || el.name);
       } else if (type === "radio") {
         const key = el.name || labelOf(el);
