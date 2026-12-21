@@ -6,6 +6,8 @@
 // @match        *://*/*
 // @run-at       document-start
 // @grant        none
+// @updateURL    https://callintakehq.com/ciq-fill.user.js
+// @downloadURL  https://callintakehq.com/ciq-fill.user.js
 // ==/UserScript==
 (function () {
   "use strict";
