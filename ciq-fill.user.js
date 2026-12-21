@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         CallIntakeHQ Formular-Ausfüller
 // @namespace    callintakehq
-// @version      1.3
-// @description  Füllt Kontaktformulare aus, die über die Posten-Seite geöffnet werden. Captcha löst Moritz selbst; danach wird automatisch abgeschickt.
+// @version      1.4
+// @description  Füllt Kontaktformulare aus, die über die Posten-Seite geöffnet werden. Ohne Captcha wird gleich abgeschickt, mit Captcha sobald es gelöst ist.
 // @match        *://*/*
 // @run-at       document-start
-// @grant        none
+// @grant        GM.getValue
+// @grant        GM.setValue
 // @updateURL    https://callintakehq.com/ciq-fill.user.js
 // @downloadURL  https://callintakehq.com/ciq-fill.user.js
 // ==/UserScript==
@@ -20,7 +21,7 @@
   };
   const KEY = "ciqfill";
   const top = window.top === window;
-  let job = null;
+  let job = null, pending = null;
 
   function decode(s) {
     s = s.replace(/-/g, "+").replace(/_/g, "/");
@@ -42,6 +43,7 @@
       try {
         const s = JSON.parse(sessionStorage.getItem(KEY) || "null");
         if (s && Date.now() - s.t < 30 * 60 * 1000 && !s.sent) job = s;
+        else if (s && s.sent && !s.result && Date.now() - (s.sentAt || 0) < 120000) pending = s;
       } catch (e) { /* kein Speicher */ }
     }
   }
@@ -241,38 +243,101 @@
     banner.textContent = text;
   }
 
-  function watchCaptcha(form, btn) {
-    let fired = false, cancel = false;
+  const SUCCESS_RE = /thank you|thanks for|message (has been )?sent|we('| wi)ll (be in touch|get back|contact you)|received your|submission (was )?(successful|received)|successfully submitted|form submitted/i;
+  const ERROR_RE = /(is|are) required|please (fill|enter|complete|correct)|invalid|there was (an|a) (error|problem)|failed to send|try again/i;
+
+  // ---------------------------------------------------------------- Ergebnis merken (für die Posten-Seite)
+  async function recordDone(id, ok) {
+    if (!id || typeof GM === "undefined" || !GM.getValue) return false;
+    try {
+      const list = JSON.parse((await GM.getValue("ciq_done", "[]")) || "[]").filter((x) => Date.now() - x.at < 3 * 86400000);
+      if (!list.some((x) => x.id === id)) list.push({ id, ok, at: Date.now() });
+      await GM.setValue("ciq_done", JSON.stringify(list));
+      return true;
+    } catch (e) { return false; }
+  }
+  function patchJob(fn) {
+    try { const s = JSON.parse(sessionStorage.getItem(KEY) || "null"); if (s) { fn(s); sessionStorage.setItem(KEY, JSON.stringify(s)); } } catch (e) {}
+  }
+
+  // Nach dem Absenden: Erfolg oder Fehler erkennen (auch wenn die Seite dafür neu lädt).
+  function watchResult(id, startText, reloaded) {
+    let k = 0;
+    const old = new Set((startText || "").split("\n").map((x) => x.trim()));
+    const iv = setInterval(async () => {
+      k++;
+      const txt = document.body ? document.body.innerText : "";
+      // nur Text, der nach dem Absenden NEU erschienen ist
+      const fresh = txt.split("\n").map((x) => x.trim()).filter((x) => x && !old.has(x)).join("\n");
+      const stillFilled = [...document.querySelectorAll("textarea")].some((t) => t.value && t.value.length > 40);
+      const okNow = /thank|success|confirm/i.test(location.pathname) ||
+        (SUCCESS_RE.test(fresh) && !(reloaded && stillFilled));
+      if (okNow) {
+        clearInterval(iv);
+        patchJob((s) => { s.result = "ok"; });
+        const saved = await recordDone(id, true);
+        say(saved ? "Gesendet ✓ – auf der Posten-Seite schon abgehakt. Nächstes Formular!" :
+          "Gesendet ✓ – auf der Posten-Seite noch „Gepostet“ tippen.", "#0b6e4f");
+      } else if (k > 6 && ERROR_RE.test(fresh)) {
+        clearInterval(iv);
+        patchJob((s) => { s.result = "error"; s.sent = false; });
+        say("Das Formular meldet einen Fehler – bitte kurz prüfen und selbst absenden.", "#b3261e");
+      } else if (k > 30) {
+        clearInterval(iv);
+        say("Abgeschickt, aber keine Bestätigung gesehen – bitte kurz prüfen, dann „Gepostet“ tippen.", "#9a5b00");
+      }
+    }, 500);
+  }
+
+  function submitNow(form, btn, id) {
+    patchJob((s) => { s.sent = true; s.sentAt = Date.now(); });
+    sentByUs = true;
+    if (dryRun) { say("TEST: würde jetzt absenden (nicht gesendet)."); return; }
+    const before = document.body ? document.body.innerText : "";
+    if (btn) btn.click(); else if (form.requestSubmit) form.requestSubmit(); else form.submit();
+    say("Wird gesendet …", "#0b6e4f");
+    watchResult(id, before);
+  }
+
+  // Kurzer Countdown mit Abbrechen, dann absenden.
+  function countdown(form, btn, id, why) {
+    let s = 3, cancel = false;
+    const show = () => say(why + " Sende in " + s + " s – hier tippen zum Abbrechen", "#0b6e4f");
+    show();
+    banner.onclick = () => { cancel = true; banner.onclick = null; say("Abgebrochen. Selbst auf Absenden tippen.", "#9a5b00"); };
+    const t = setInterval(() => {
+      if (cancel) return clearInterval(t);
+      if (--s > 0) return show();
+      clearInterval(t); banner.onclick = null;
+      submitNow(form, btn, id);
+    }, 1000);
+  }
+
+  // Sichtbares Captcha: warten, bis es gelöst ist (von dir, oder es hakt sich von selbst ab), dann senden.
+  function watchCaptcha(form, btn, id) {
     const tokens = () => [...document.querySelectorAll(TOKEN_SEL)];
-    const before = new Map(tokens().map((t) => [t, t.value]));
     const t0 = Date.now();
     const iv = setInterval(() => {
-      if (fired) return;
-      // erst wenn ein Token NEU entsteht, nachdem ausgefüllt wurde, und ein sichtbares Captcha da ist
-      if (Date.now() - t0 > 1500 && hasCaptcha() &&
-          tokens().some((t) => t.value && t.value.length > 20 && t.value !== before.get(t))) {
-        fired = true; clearInterval(iv);
-        let s = 2;
-        say("Captcha gelöst. Sende in " + s + " s – hier tippen zum Abbrechen", "#0b6e4f");
-        banner.onclick = () => { cancel = true; say("Abgebrochen. Selbst auf Absenden tippen.", "#9a5b00"); };
-        const t = setInterval(() => {
-          if (cancel) { clearInterval(t); return; }
-          s--;
-          if (s > 0) { say("Captcha gelöst. Sende in " + s + " s – hier tippen zum Abbrechen"); return; }
-          clearInterval(t);
-          banner.onclick = null;
-          markSent();
-          if (dryRun) { say("TEST: würde jetzt absenden (nicht gesendet)."); return; }
-          if (btn) btn.click(); else if (form.requestSubmit) form.requestSubmit(); else form.submit();
-          say("Abgeschickt. Zurück zur Posten-Seite und „Gepostet“ tippen.", "#0b6e4f");
-        }, 1000);
+      if (Date.now() - t0 > 1000 && hasCaptcha() && tokens().some((t) => t.value && t.value.length > 20)) {
+        clearInterval(iv);
+        countdown(form, btn, id, "Captcha gelöst ✓.");
       }
     }, 400);
   }
 
-  function markSent() {
-    try { const s = JSON.parse(sessionStorage.getItem(KEY) || "null"); if (s) { s.sent = true; sessionStorage.setItem(KEY, JSON.stringify(s)); } } catch (e) {}
+  // Schickst du selbst ab, merken wir es uns trotzdem.
+  function hookManualSubmit(form, id) {
+    const mark = () => {
+      if (sentByUs) return;
+      sentByUs = true;
+      patchJob((s) => { s.sent = true; s.sentAt = Date.now(); });
+      watchResult(id, document.body ? document.body.innerText : "");
+    };
+    form.addEventListener("submit", mark, true);
+    const b = submitButton(form);
+    if (b) b.addEventListener("click", () => setTimeout(mark, 50), true);
   }
+  let sentByUs = false;
 
   // Nur ein sichtbares Captcha zählt, das ein Mensch anklicken muss (reCAPTCHA v2, hCaptcha, Turnstile).
   // Unsichtbare Prüfungen (reCAPTCHA v3) füllen ihr Feld von selbst – die lösen nie ein Absenden aus.
@@ -311,30 +376,30 @@
       }
       const r = fillForm(form, data.s || "", data.m || "");
       if (!r.msgDone && ++tries < 30) return setTimeout(attempt, 500);
+      if (inFrame) { try { window.parent.postMessage({ ciqframe: true }, "*"); } catch (e) {} }
       const btn = submitButton(form);
-      const cap = hasCaptcha(form);
+      hookManualSubmit(form, data.id);
       form.scrollIntoView({ block: "center" });
-      const capEl = cap;
-      if (capEl) capEl.scrollIntoView({ block: "center" });
-      let msg = "Ausgefüllt.";
-      if (r.missing.length) msg += " Bitte noch selbst: " + r.missing.slice(0, 3).join(", ") + ".";
-      msg += !cap ? " Kein Captcha zu sehen – bitte selbst auf Absenden tippen." :
-        r.missing.length ? " Dann Captcha lösen und selbst auf Absenden tippen." : " Jetzt nur das Captcha lösen – danach geht's automatisch raus.";
-      say(msg, r.missing.length ? "#9a5b00" : "#0b6e4f");
-      if (inFrame) { try { window.parent.postMessage({ ciqdone: true }, "*"); } catch (e) {} }
-      if (cap && !r.missing.length) watchCaptcha(form, btn);
-      if (!cap) {   // manche Seiten laden das Captcha erst später
-        let k = 0;
-        const iv = setInterval(() => {
-          if (++k > 40) return clearInterval(iv);
-          if (hasCaptcha(form)) {
-            clearInterval(iv);
-            say(r.missing.length ? "Bitte noch selbst: " + r.missing.slice(0, 3).join(", ") + ". Dann Captcha lösen und absenden." :
-              "Ausgefüllt. Jetzt nur das Captcha lösen – danach geht's automatisch raus.", r.missing.length ? "#9a5b00" : "#0b6e4f");
-            if (!r.missing.length) watchCaptcha(form, btn);
-          }
-        }, 500);
+      if (r.missing.length) {
+        say("Ausgefüllt. Bitte noch selbst: " + r.missing.slice(0, 3).join(", ") + ". Dann absenden.", "#9a5b00");
+        return;
       }
+      // kurz warten: manche Seiten laden ihr Captcha erst nach ein paar Sekunden
+      let k = 0;
+      const decide = () => {
+        const cap = hasCaptcha();
+        if (cap) {
+          cap.scrollIntoView({ block: "center" });
+          say("Ausgefüllt. Nur noch das Captcha antippen – danach geht's automatisch raus.", "#0b6e4f");
+          watchCaptcha(form, btn, data.id);
+        } else if (++k < 6) {
+          say("Ausgefüllt. Prüfe kurz die Seite …", "#0b6e4f");
+          setTimeout(decide, 500);
+        } else {
+          countdown(form, btn, data.id, "Ausgefüllt, kein Captcha nötig.");
+        }
+      };
+      decide();
     };
     attempt();
   }
@@ -342,13 +407,30 @@
   const start = (fn) => (document.readyState === "loading" ? document.addEventListener("DOMContentLoaded", fn) : fn());
   let frameDone = false, frameStarted = false;
   if (top && job) {
-    window.addEventListener("message", (e) => { if (e.data && e.data.ciqdone) frameDone = true; });
+    window.addEventListener("message", (e) => { if (e.data && e.data.ciqframe) frameDone = true; });
     start(() => setTimeout(() => run(job, false), 300));
   }
+  // Seite nach dem Absenden neu geladen (Danke-Seite): Ergebnis hier erkennen
+  if (top && !job && pending) start(() => watchResult(pending.id, "", true));
   if (!top) {
     window.addEventListener("message", (e) => {
       if (frameStarted || e.source !== window.parent) return;
       if (e.data && e.data.ciqfill && typeof e.data.ciqfill.m === "string") { frameStarted = true; start(() => run(e.data.ciqfill, true)); }
     });
   }
+
+  // ---------------------------------------------------------------- Brücke zur Posten-Seite
+  // Auf der Posten-Seite: erledigte Formulare melden, die Seite hakt sie dann selbst ab.
+  start(() => {
+    if (!document.querySelector('meta[name="ciq-posten"]') || typeof GM === "undefined" || !GM.getValue) return;
+    const push = async () => {
+      try {
+        const list = JSON.parse((await GM.getValue("ciq_done", "[]")) || "[]");
+        window.postMessage({ ciqDoneList: list, ciqScript: "1.4" }, "*");
+      } catch (e) {}
+    };
+    push();
+    setInterval(push, 3000);
+    document.addEventListener("visibilitychange", push);
+  });
 })();
