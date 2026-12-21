@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CallIntakeHQ Formular-Ausfüller
 // @namespace    callintakehq
-// @version      1.1
+// @version      1.2
 // @description  Füllt Kontaktformulare aus, die über die Posten-Seite geöffnet werden. Captcha löst Moritz selbst; danach wird automatisch abgeschickt.
 // @match        *://*/*
 // @run-at       document-start
@@ -173,23 +173,36 @@
       const d = desc(el);
       const req = el.required || el.getAttribute("aria-required") === "true" || /\*/.test(labelOf(el));
       if (tag === "select") {
-        let o = null;
-        if (/\bstate\b|province/.test(d)) o = opt(el, /^(texas|tx)$/i);
-        else if (/country/.test(d)) o = opt(el, /^(united states|usa|us|united states of america)$/i);
+        let o = null, force = false;
+        if (/\bstate\b|province/.test(d)) { o = opt(el, /^(texas|tx)$/i); force = true; }
+        else if (/country/.test(d)) { o = opt(el, /^(united states|usa|us|united states of america)$/i); force = true; }
+        else if (/region|area/.test(d)) o = opt(el, /texas|south ?west|south ?central|^south$|central/i);
+        else if (/new (customer|client)|first time/.test(d)) o = opt(el, /^(yes|new)/i);
+        else if (/existing|current (customer|client)|returning/.test(d)) o = opt(el, /^no/i);
         else if (/hear|referr|source|find us/.test(d)) o = opt(el, /website|internet|online|google|search|other/i);
         else if (/contact (method|preference)|prefer/.test(d)) o = opt(el, /e-?mail/i);
         if (!o) o = opt(el, /^(other|general|general (question|inquiry)|question|inquiry|something else|business|partnership|vendor|other inquiry)/i);
-        if (o && el.selectedIndex <= 0) { setVal(el, o.value); n++; } else if (!o && req && el.selectedIndex <= 0) missing.push(labelOf(el) || el.name);
+        if (o && (el.selectedIndex <= 0 || force)) { setVal(el, o.value); n++; } else if (!o && req && el.selectedIndex <= 0) missing.push(labelOf(el) || el.name);
       } else if (type === "checkbox") {
-        if (/consent|agree|privacy|terms|policy|accept|contact me|permission|acknowledge|human|i understand/.test(d)) { check(el); n++; }
+        const marketing = /\bsms\b|text messages?|marketing|newsletter|promotion|special offers|mailing list/.test(d);
+        if (req || (!marketing && /consent|agree|privacy|terms|policy|accept|contact me|permission|acknowledge|human|i understand/.test(d))) { check(el); n++; }
         else if (req) missing.push(labelOf(el) || el.name);
       } else if (type === "radio") {
         const key = el.name || labelOf(el);
         if (radiosDone.has(key)) continue;
-        if (/e-?mail/i.test((el.value || "") + " " + labelOf(el))) { check(el); radiosDone.add(key); n++; }
+        const group = [...form.querySelectorAll('input[type="radio"][name="' + CSS.escape(el.name) + '"]')];
+        const gq = (el.closest("fieldset") ? el.closest("fieldset").innerText : "") + " " + d;
+        const pickR = (re) => group.find((r) => re.test((r.value || "") + " " + labelOf(r)));
+        let rr = null;
+        if (/new (customer|client)|first time/i.test(gq)) rr = pickR(/\b(yes|new)\b/i);
+        else if (/existing|current (customer|client)|returning/i.test(gq)) rr = pickR(/\bno\b/i);
+        else rr = pickR(/e-?mail/i);
+        if (rr) { check(rr); radiosDone.add(key); n++; }
         else if (req && !form.querySelector('input[type="radio"][name="' + CSS.escape(el.name) + '"]:checked')) {
           missing.push(labelOf(el) || el.name); radiosDone.add(key);
         }
+      } else if (/number of (business )?locations|how many locations|employees|team size|staff size/.test(d) && !el.value) {
+        setVal(el, "1"); n++;
       } else if (["date", "datetime-local", "time", "month", "week", "number"].includes(type)) {
         if (req && !el.value) missing.push(labelOf(el) || el.name);
       } else {
@@ -289,6 +302,18 @@
       say(msg, r.missing.length ? "#9a5b00" : "#0b6e4f");
       if (inFrame) { try { window.parent.postMessage({ ciqdone: true }, "*"); } catch (e) {} }
       if (cap && !r.missing.length) watchCaptcha(form, btn);
+      if (!cap) {   // manche Seiten laden das Captcha erst später
+        let k = 0;
+        const iv = setInterval(() => {
+          if (++k > 40) return clearInterval(iv);
+          if (hasCaptcha(form)) {
+            clearInterval(iv);
+            say(r.missing.length ? "Bitte noch selbst: " + r.missing.slice(0, 3).join(", ") + ". Dann Captcha lösen und absenden." :
+              "Ausgefüllt. Jetzt nur das Captcha lösen – danach geht's automatisch raus.", r.missing.length ? "#9a5b00" : "#0b6e4f");
+            if (!r.missing.length) watchCaptcha(form, btn);
+          }
+        }, 500);
+      }
     };
     attempt();
   }
