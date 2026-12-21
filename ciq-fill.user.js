@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CallIntakeHQ Formular-Ausfüller
 // @namespace    callintakehq
-// @version      1.2
+// @version      1.3
 // @description  Füllt Kontaktformulare aus, die über die Posten-Seite geöffnet werden. Captcha löst Moritz selbst; danach wird automatisch abgeschickt.
 // @match        *://*/*
 // @run-at       document-start
@@ -123,7 +123,7 @@
   // Welche Art Feld ist das? Reihenfolge: autocomplete-Angabe, Feldtyp, dann die eigene Beschriftung.
   function kind(el, type, d) {
     const ac = (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).filter((x) => AC[x]).pop();
-    if (ac) return AC[ac];
+    if (ac && ac !== "name") return AC[ac];   // "name" setzen manche Seiten auf jedes Feld – da zählt die Beschriftung
     if (type === "email") return "email";
     if (type === "tel") return "phone";
     if (type === "url") return "website";
@@ -141,7 +141,7 @@
     if (/country/.test(d)) return "country";
     if (/address|street/.test(d)) return "address";
     if (/hear about|referr|how did you find|find us/.test(d)) return "heard";
-    if (/\bname\b|your-name|full.?name|contact.?name|^name/.test(d)) return "name";
+    if (/\bname\b|your-name|full.?name|contact.?name|^name/.test(d) || ac === "name") return "name";
     if (/message|comment|how can we help|details|question|inquiry|enquiry|describe|tell us|additional/.test(d)) return "message";
     return "";
   }
@@ -241,10 +241,14 @@
 
   function watchCaptcha(form, btn) {
     let fired = false, cancel = false;
-    const tokens = () => [...form.querySelectorAll(TOKEN_SEL), ...document.querySelectorAll(TOKEN_SEL)];
+    const tokens = () => [...document.querySelectorAll(TOKEN_SEL)];
+    const before = new Map(tokens().map((t) => [t, t.value]));
+    const t0 = Date.now();
     const iv = setInterval(() => {
       if (fired) return;
-      if (tokens().some((t) => t.value && t.value.length > 20)) {
+      // erst wenn ein Token NEU entsteht, nachdem ausgefüllt wurde, und ein sichtbares Captcha da ist
+      if (Date.now() - t0 > 1500 && hasCaptcha() &&
+          tokens().some((t) => t.value && t.value.length > 20 && t.value !== before.get(t))) {
         fired = true; clearInterval(iv);
         let s = 2;
         say("Captcha gelöst. Sende in " + s + " s – hier tippen zum Abbrechen", "#0b6e4f");
@@ -256,6 +260,7 @@
           clearInterval(t);
           banner.onclick = null;
           markSent();
+          if (dryRun) { say("TEST: würde jetzt absenden (nicht gesendet)."); return; }
           if (btn) btn.click(); else if (form.requestSubmit) form.requestSubmit(); else form.submit();
           say("Abgeschickt. Zurück zur Posten-Seite und „Gepostet“ tippen.", "#0b6e4f");
         }, 1000);
@@ -267,13 +272,27 @@
     try { const s = JSON.parse(sessionStorage.getItem(KEY) || "null"); if (s) { s.sent = true; sessionStorage.setItem(KEY, JSON.stringify(s)); } } catch (e) {}
   }
 
-  function hasCaptcha(form) {
-    const q = 'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], .g-recaptcha, .h-captcha, .cf-turnstile';
-    return form.querySelector(q) || document.querySelector(q);
+  // Nur ein sichtbares Captcha zählt, das ein Mensch anklicken muss (reCAPTCHA v2, hCaptcha, Turnstile).
+  // Unsichtbare Prüfungen (reCAPTCHA v3) füllen ihr Feld von selbst – die lösen nie ein Absenden aus.
+  function hasCaptcha() {
+    for (const f of document.querySelectorAll("iframe")) {
+      const src = (f.src || "").toLowerCase(), w = f.getBoundingClientRect().width;
+      if (w < 100 || !vis(f)) continue;
+      if (src.includes("recaptcha") && src.includes("anchor") && !src.includes("size=invisible")) return f;
+      if (src.includes("hcaptcha") && !src.includes("invisible")) return f;
+      if (src.includes("challenges.cloudflare.com")) return f;
+    }
+    for (const d of document.querySelectorAll(".g-recaptcha, .h-captcha, .cf-turnstile")) {
+      if ((d.getAttribute("data-size") || "").toLowerCase() === "invisible") continue;
+      if (d.getBoundingClientRect().width >= 100) return d;
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------- Ablauf
+  let dryRun = false;
   function run(data, inFrame) {
+    dryRun = !!data.dry;
     let tries = 0;
     const attempt = () => {
       if (frameDone) return;
@@ -293,7 +312,7 @@
       const btn = submitButton(form);
       const cap = hasCaptcha(form);
       form.scrollIntoView({ block: "center" });
-      const capEl = form.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], .g-recaptcha, .h-captcha, .cf-turnstile');
+      const capEl = cap;
       if (capEl) capEl.scrollIntoView({ block: "center" });
       let msg = "Ausgefüllt.";
       if (r.missing.length) msg += " Bitte noch selbst: " + r.missing.slice(0, 3).join(", ") + ".";
